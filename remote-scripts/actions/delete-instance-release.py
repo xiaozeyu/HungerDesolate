@@ -207,6 +207,41 @@ def dst_directory(release_id):
     return path
 
 
+def state_directory_exists(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+        reject("RELEASE_DELETE_STATE_INVALID")
+    return True
+
+
+def orphaned_create_task(task_id, state, host_id, active_instance_ids):
+    target = state.get("target")
+    if (state.get("schemaVersion") != 1 or state.get("operation") != "instanceCreate"
+            or state.get("taskId") != task_id or state.get("operationId") != task_id
+            or not isinstance(target, dict) or target.get("hostId") != host_id
+            or not valid_uuid(target.get("instanceId")) or target["instanceId"] in active_instance_ids):
+        return False
+    try:
+        (ROOT / "instances" / target["instanceId"]).lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        return False
+
+    # An interrupted task is history only after the instance is gone and the worker is stopped.
+    unit = "famine-instance-" + task_id.replace("-", "") + ".service"
+    try:
+        result = subprocess.run(["systemctl", "show", "--property=ActiveState", "--value", unit],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.strip() in ("inactive", "failed")
+
+
 def inspect_release(request, check_build=True):
     host_id, release_id = request.get("hostId"), request.get("releaseId")
     if not valid_uuid(host_id) or not valid_uuid(release_id):
@@ -225,14 +260,12 @@ def inspect_release(request, check_build=True):
     registry = safe_json(REGISTRY)
     if registry.get("schemaVersion") != 1 or registry.get("hostId") != host_id or not isinstance(registry.get("instances"), list):
         reject("RELEASE_DELETE_STATE_INVALID")
-    instance_refs = {item.get("instanceId") for item in registry["instances"]
-                     if isinstance(item, dict) and item.get("lifecycle") != "retired"
-                     and item.get("dstReleaseId") == release_id}
+    active_instances = [item for item in registry["instances"]
+                        if isinstance(item, dict) and item.get("lifecycle") != "retired"]
+    active_instance_ids = {item.get("instanceId") for item in active_instances}
+    instance_refs = {item.get("instanceId") for item in active_instances if item.get("dstReleaseId") == release_id}
     instances_root = ROOT / "instances"
-    if instances_root.exists():
-        info = instances_root.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
-            reject("RELEASE_DELETE_STATE_INVALID")
+    if state_directory_exists(instances_root):
         for instance_dir in instances_root.iterdir():
             if instance_dir.is_symlink() or not instance_dir.is_dir() or not valid_uuid(instance_dir.name):
                 continue
@@ -249,16 +282,21 @@ def inspect_release(request, check_build=True):
         reject("RELEASE_DELETE_STATE_INVALID")
     task_refs = []
     tasks = ROOT / "tasks"
-    if tasks.exists():
+    if state_directory_exists(tasks):
         for task_dir in tasks.iterdir():
-            if not task_dir.is_dir() or task_dir.is_symlink() or not valid_uuid(task_dir.name):
+            if not valid_uuid(task_dir.name) or not state_directory_exists(task_dir):
                 continue
             release_path = task_dir / "release.json"
-            if release_path.exists() and safe_json(release_path, 65536).get("releaseId") == release_id:
-                status_path = task_dir / "status.json"
-                status = safe_json(status_path, 65536).get("status") if status_path.exists() else "unknown"
-                if status not in ("succeeded", "failed", "cancelled"):
-                    task_refs.append(task_dir.name)
+            if not release_path.exists() or safe_json(release_path, 65536).get("releaseId") != release_id:
+                continue
+            status_path = task_dir / "status.json"
+            state = safe_json(status_path, 65536) if status_path.exists() else None
+            status = state.get("status") if isinstance(state, dict) else None
+            if status in ("succeeded", "failed", "cancelled"):
+                continue
+            if status == "interrupted" and orphaned_create_task(task_dir.name, state, host_id, active_instance_ids):
+                continue
+            task_refs.append(task_dir.name)
     same_image = [item.get("releaseId") for item in catalog["releases"]
                   if isinstance(item, dict) and item.get("imageDigest") == entry.get("imageDigest")]
     containers = image_containers(entry.get("imageDigest"))
